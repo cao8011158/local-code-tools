@@ -25,6 +25,7 @@ from .cgr_runtime import (
     MODEL,
     MODEL_FILES,
     MODEL_REVISION,
+    SearchMode,
     bind_indexes,
     cgr_environment,
     configure,
@@ -48,6 +49,8 @@ from .cgr_runtime import (
 
 def ensure_model(config):
     """Fetch public model assets once, before enabling offline inference."""
+    if config.embedding_model == "voyage-code-4":
+        return
     config.model_cache.mkdir(parents=True, exist_ok=True)
     cache = config.model_cache / "hub"
     snapshot = model_snapshot(config)
@@ -475,8 +478,15 @@ def serve(config):
         return current
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
-    def hybrid_search(query: str, top_k: int = 5, project: str | None = None) -> list[dict]:
-        """Find code nodes using vector search and BM25.
+    def hybrid_search(
+        query: str, top_k: int = 5, project: str | None = None, mode: SearchMode | None = None
+    ) -> list[dict]:
+        """Find code nodes using the English terms in the DOC glossary.
+
+        Use English for descriptions and preserve exact code identifiers. Known glossary aliases
+        are normalized. Dense uses code embeddings, sparse uses function names and docstrings in
+        BM25, and hybrid combines both rankings. All modes use the same normalized query.
+        Omit mode to use dense on Voyage profiles or hybrid on legacy UniXcoder profiles.
 
         For project, use a CGR project name returned by the graph MCP's list_projects.
         LCT code aliases are also accepted. Omit project to search all configured
@@ -484,14 +494,20 @@ def serve(config):
         as qualified_name when calling a graph tool.
         """
         try:
-            return search_code(current_config(), query, top_k, project)
-        except ValueError as error:
+            return search_code(current_config(), query, top_k, project, mode=mode)
+        except (ValueError, RuntimeError) as error:
             raise ToolError(str(error)) from error
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def search_docs(query: str, top_k: int = 5, category: str | None = None) -> list[dict]:
-        """Find Markdown sections. Categories are contract, implementation, history, experiment."""
-        return search_documents(current_config(), query, top_k, category)
+        """Find DOC Markdown sections with Chinese glossary terms and original code identifiers.
+
+        Categories are contract, implementation, history, and experiment.
+        """
+        try:
+            return search_documents(current_config(), query, top_k, category)
+        except (ValueError, RuntimeError) as error:
+            raise ToolError(str(error)) from error
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=False))
     def refresh_index(project: str) -> dict:
@@ -532,6 +548,12 @@ def main(argv=None):
             sub.add_argument("--top-k", type=int, default=5)
         if command in {"hybrid-search", "refresh"}:
             sub.add_argument("--project", required=command == "refresh")
+        if command == "hybrid-search":
+            sub.add_argument(
+                "--mode",
+                choices=("dense", "sparse", "hybrid"),
+                help="Defaults to dense on Voyage profiles or hybrid on UniXcoder profiles.",
+            )
         if command == "doc-search":
             sub.add_argument("--category", choices=CATEGORIES)
     args = parser.parse_args(argv)
@@ -540,10 +562,16 @@ def main(argv=None):
         bind_indexes(config)
         if args.command == "graph-mcp":
             configure(config)
-            return subprocess.call(
-                [str(CGR), "mcp-server", "--read-only", "--workspace", config.name],
-                cwd=HERE,
-            )
+            command = [str(CGR), "mcp-server", "--read-only", "--workspace", config.name]
+            if config.embedding_model == "voyage-code-4":
+                from .voyage import query_server
+
+                with query_server() as (url, token):
+                    env = os.environ.copy()
+                    env.pop("VOYAGE_API_KEY", None)
+                    env.update(OPENAI_EMBEDDING_BASE_URL=url, OPENAI_EMBEDDING_API_KEY=token)
+                    return subprocess.call(command, cwd=HERE, env=env)
+            return subprocess.call(command, cwd=HERE)
         if args.command == "local-mcp":
             serve(config)
             return 0
@@ -552,7 +580,7 @@ def main(argv=None):
         elif args.command == "refresh":
             result = refresh_registered(config, args.project)
         elif args.command == "hybrid-search":
-            result = search_code(config, args.query, args.top_k, args.project)
+            result = search_code(config, args.query, args.top_k, args.project, mode=args.mode)
         else:
             result = search_documents(config, args.query, args.top_k, args.category)
         print(json.dumps(result, ensure_ascii=False, indent=2))

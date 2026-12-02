@@ -38,11 +38,17 @@ class Config:
     added_repositories: tuple[str, ...] = ()
     base_identity: str | None = None
     published_repositories: tuple[str, ...] = ()
+    embedding_model: str = "unixcoder"
+    terminology_file: Path | None = None
+    voyage_document_port: int = 6743
 
     @property
     def collection(self):
         """Namespace points by installation, including configs with the same name."""
-        identity = hashlib.sha256(os.path.normcase(str(self.data)).encode()).hexdigest()[:16]
+        namespace = os.path.normcase(str(self.data))
+        if self.embedding_model != "unixcoder":
+            namespace = f"{namespace}\n{self.embedding_model}\ndocument\n1024"
+        identity = hashlib.sha256(namespace.encode()).hexdigest()[:16]
         return f"lct_{self.name}_{identity}"
 
     @property
@@ -59,18 +65,24 @@ class Config:
         """Bind persisted indexes to their owning checkouts and configuration."""
         if self.base_identity is not None:
             return self.base_identity
-        return json.dumps(
-            {
-                "name": self.name,
-                "qdrant_url": self.qdrant_url,
-                "schema": 1,
-                "repos": {
-                    key: [str(repo.path), repo.kind, repo.name, repo.exclude, repo.exclude_dirs]
-                    for key, repo in self.repositories.items()
-                },
+        identity = {
+            "name": self.name,
+            "qdrant_url": self.qdrant_url,
+            "schema": 1,
+            "repos": {
+                key: [str(repo.path), repo.kind, repo.name, repo.exclude, repo.exclude_dirs]
+                for key, repo in self.repositories.items()
             },
-            sort_keys=True,
-        )
+        }
+        if self.embedding_model != "unixcoder":
+            identity["embedding"] = {
+                "model": self.embedding_model,
+                "dimensions": 1024,
+                "input_types": ["document", "query"],
+                "truncation": False,
+                "document_port": self.voyage_document_port,
+            }
+        return json.dumps(identity, sort_keys=True)
 
 
 def load_config(path):
@@ -125,6 +137,22 @@ def load_config(path):
     service_dir = resolve(qdrant["directory"]) if "directory" in qdrant else None
     if (exe is None) != (service_dir is None):
         raise ValueError("Qdrant executable and directory must be configured together")
+    embedding_model = raw.get("embedding_model", "unixcoder")
+    if embedding_model not in ("unixcoder", "voyage-code-4"):
+        raise ValueError("embedding_model must be unixcoder or voyage-code-4")
+    document_port = raw.get("voyage_document_port", 6743)
+    if type(document_port) is not int or not 1024 <= document_port <= 65535:
+        raise ValueError("voyage_document_port must be an integer from 1024 to 65535")
+    terminology = raw.get("terminology_file")
+    if terminology is not None:
+        glossary = resolve(terminology)
+    elif embedding_model == "voyage-code-4":
+        docs_repo = next((repo for repo in repos.values() if repo.kind == "docs"), None)
+        if docs_repo is None:
+            raise ValueError("Voyage code search requires the shared DOC terminology_file")
+        glossary = docs_repo.path / "docs" / "TERMINOLOGY.md"
+    else:
+        glossary = None
     config = Config(
         path,
         name,
@@ -135,6 +163,9 @@ def load_config(path):
         service_dir,
         repos,
         mcp_prefix,
+        embedding_model=embedding_model,
+        terminology_file=glossary,
+        voyage_document_port=document_port,
     )
     registry = config.data / "repository_registry.json"
     if not registry.exists():

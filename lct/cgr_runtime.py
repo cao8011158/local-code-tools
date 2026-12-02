@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -29,6 +29,7 @@ HERE = Path(__file__).resolve().parent.parent
 MODEL = "microsoft/unixcoder-base"
 MODEL_REVISION = "5604afdc964f6c53782a6813140ade5216b99006"
 MODEL_FILES = ("config.json", "vocab.json", "merges.txt", "pytorch_model.bin")
+SearchMode = Literal["dense", "sparse", "hybrid"]
 
 
 def model_snapshot(config):
@@ -39,7 +40,7 @@ def model_snapshot(config):
 
 def cgr_environment(config):
     """Return the same local CGR settings for refresh, queries and official MCP."""
-    return {
+    environment = {
         "CGR_HOME": str(config.data / "cgr"),
         "SQLITE_GRAPH_PATH": str(config.data / "cgr" / "graph.sqlite"),
         "GRAPH_BACKEND": "sqlite",
@@ -73,6 +74,20 @@ def cgr_environment(config):
         "CYPHER_MODEL": "",
         "NO_PROXY": "localhost,127.0.0.1,::1",
     }
+    if config.embedding_model == "voyage-code-4":
+        from .voyage import DIMENSIONS
+
+        environment.update(
+            QDRANT_VECTOR_DIM=str(DIMENSIONS),
+            CGR_EMBEDDING_PROVIDER="openai",
+            CGR_EMBEDDING_REVISION="",
+            OPENAI_EMBEDDING_MODEL=config.embedding_model,
+            OPENAI_EMBEDDING_DIMENSIONS=str(DIMENSIONS),
+            OPENAI_EMBEDDING_BASE_URL=f"http://127.0.0.1:{config.voyage_document_port}/v1",
+            OPENAI_EMBEDDING_API_KEY="",
+            OPENAI_EMBEDDING_TIMEOUT="75",
+        )
+    return environment
 
 
 def configure(config):
@@ -256,10 +271,22 @@ def refresh_index(config, project: str) -> dict:
                 ]
                 for pattern in config.repositories[project].exclude:
                     command.extend(["--exclude", pattern])
-                with log.open("w", encoding="utf-8") as stream:
+                bridge = nullcontext(None)
+                if config.embedding_model == "voyage-code-4":
+                    from .voyage import document_server
+
+                    bridge = document_server(config.voyage_document_port)
+                with bridge as credentials, log.open("w", encoding="utf-8") as stream:
+                    env = os.environ.copy()
+                    env.pop("VOYAGE_API_KEY", None)
+                    if credentials is not None:
+                        env["OPENAI_EMBEDDING_BASE_URL"], env["OPENAI_EMBEDDING_API_KEY"] = (
+                            credentials
+                        )
                     subprocess.run(
                         command,
                         cwd=HERE,
+                        env=env,
                         stdin=subprocess.DEVNULL,
                         stdout=stream,
                         stderr=subprocess.STDOUT,
@@ -283,6 +310,7 @@ def refresh_index(config, project: str) -> dict:
                         {
                             "nodes": len(records),
                             "vectors": count,
+                            "embedding_model": config.embedding_model,
                             "entry_changes": changes,
                             "cgr_seconds": round(sync_seconds, 3),
                             "verification_seconds": round(verify_seconds, 3),
@@ -374,8 +402,44 @@ def published_graph_members(config):
     )
 
 
-def hybrid_search(config, query: str, top_k: int = 5, project: str | None = None) -> list[dict]:
-    """Search ready code projects and require graph membership for registry additions."""
+def _search_query(config, query, language):
+    """Map known glossary aliases to the language of the requested index."""
+    if config.terminology_file is None:
+        return query
+    from .terminology import normalize_query
+
+    return normalize_query(config.terminology_file, query, language=language)
+
+
+def _code_query_vector(config, query):
+    """Encode the normalized query in the same space as the published documents."""
+    if config.embedding_model == "voyage-code-4":
+        from .voyage import embed_queries
+
+        return embed_queries([query])[0]
+    from codebase_rag.embedder import _unixcoder_embed_code
+
+    return _unixcoder_embed_code(query, None)
+
+
+def hybrid_search(
+    config,
+    query: str,
+    top_k: int = 5,
+    project: str | None = None,
+    *,
+    mode: SearchMode | None = None,
+) -> list[dict]:
+    """Search ready projects, defaulting to dense for Voyage or hybrid for UniXcoder.
+
+    Repositories added through the registry also require published graph membership.
+    """
+    validate_query(query, top_k)
+    if mode is None:
+        mode = "dense" if config.embedding_model == "voyage-code-4" else "hybrid"
+    elif mode not in ("dense", "sparse", "hybrid"):
+        raise ValueError("mode must be dense, sparse, or hybrid")
+    query = _search_query(config, query, "en")
     validate_query(query, top_k)
     projects = config.code
     if project is not None:
@@ -387,8 +451,8 @@ def hybrid_search(config, query: str, top_k: int = 5, project: str | None = None
                 "list_projects, a configured code alias, or omit project."
             )
         projects = (alias,)
-    configure(config)
-    from codebase_rag.embedder import _unixcoder_embed_code
+    if mode != "sparse":
+        configure(config)
 
     try:
         with guard(config, config.code[0]), database(config, config.code[0]) as db:
@@ -406,6 +470,12 @@ def hybrid_search(config, query: str, top_k: int = 5, project: str | None = None
                     ready.append(alias)
                 projects = tuple(ready)
             published = require_ready(db, projects)
+            if config.embedding_model == "voyage-code-4" and any(
+                batch.get("embedding_model") != config.embedding_model for batch in published
+            ):
+                raise RuntimeError(
+                    "Published code indexes do not match the configured embedding model"
+                )
             if project is not None and alias in config.added_repositories:
                 if alias not in published_graph_members(config):
                     raise RuntimeError(
@@ -414,19 +484,21 @@ def hybrid_search(config, query: str, top_k: int = 5, project: str | None = None
             limit = min(top_k, sum(result["nodes"] for result in published))
             if limit == 0:
                 return []
-            lexical = candidates(db, query, limit, projects)
+            lexical = candidates(db, query, limit, projects) if mode != "dense" else []
             rows = {(r["project"], r["node_id"]): json.loads(r["metadata"]) for r in lexical}
-            points = (
-                qdrant()
-                .query_points(
-                    collection_name=config.collection,
-                    query=_unixcoder_embed_code(query, None),
-                    limit=limit,
-                    query_filter=project_filter(config, projects),
-                    with_payload=["node_id", "project", "qualified_name"],
+            points = []
+            if mode != "sparse":
+                points = (
+                    qdrant()
+                    .query_points(
+                        collection_name=config.collection,
+                        query=_code_query_vector(config, query),
+                        limit=limit,
+                        query_filter=project_filter(config, projects),
+                        with_payload=["node_id", "project", "qualified_name"],
+                    )
+                    .points
                 )
-                .points
-            )
             project_by_slug = {config.repositories[p].name: p for p in projects}
             vector_keys = []
             for point in points:
@@ -468,6 +540,8 @@ def search_docs(
         raise ValueError("This configuration has no documentation repository")
     if category is not None and category not in CATEGORIES:
         raise ValueError("category must be contract, implementation, history, or experiment")
+    query = _search_query(config, query, "zh")
+    validate_query(query, top_k)
     try:
         with guard(config, config.doc), database(config, config.doc) as db:
             publication = require_ready(db, (config.doc,))[0]

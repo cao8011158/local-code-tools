@@ -1,7 +1,10 @@
 name = "agentic_trpg"
 mcp_prefix = "lct"
-index_dir = "../.local/agentic-trpg"
+index_dir = "../.local/agentic-trpg-voyage"
 model_cache = "../.local/model"
+embedding_model = "voyage-code-4"
+voyage_document_port = 6743
+terminology_file = "../../agentic-trpg/docs/TERMINOLOGY.md"
 
 [qdrant]
 url = "http://127.0.0.1:6333"
@@ -10,7 +13,7 @@ url = "http://127.0.0.1:6333"
 kind = "code"
 name = "trpg-state-machine"
 path = "../../trpg-state-machine"
-exclude = [".worktrees", ".test-tmp", ".uv-cache", ".agents", "tests", "dist", "docs"]
+exclude = [".worktrees", ".test-tmp", ".uv-cache", ".uvc101", ".venv-ruo101-fixed", ".agents", "tests", "dist", "docs"]
 
 [repositories.RE]
 kind = "code"
